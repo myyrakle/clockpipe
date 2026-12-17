@@ -722,19 +722,24 @@ impl PostgresConnection {
                 c.udt_name as data_type,
                 coalesce(c.character_maximum_length, 0) as length,
                 c.is_nullable = 'YES' as nullable,
+                -- information_schema.table_constraints only lists tables the current role owns or holds a
+                -- non-SELECT privilege on, so a SELECT-only replication role would see no primary key.
+                -- pg_catalog.pg_index is readable by every role.
                 EXISTS(
                     SELECT 1
                     FROM
-                        information_schema.table_constraints tc
+                        pg_catalog.pg_index i
                     JOIN
-                        information_schema.key_column_usage kcu
-                        ON tc.constraint_name = kcu.constraint_name
-                        AND tc.table_schema = kcu.table_schema
+                        pg_catalog.pg_class t ON t.oid = i.indrelid
+                    JOIN
+                        pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                    JOIN
+                        pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey)
                     WHERE 1=1
-                        AND tc.constraint_type = 'PRIMARY KEY'
-                        AND tc.table_schema = c.table_schema
-                        AND tc.table_name = c.table_name
-                        AND kcu.column_name = c.column_name
+                        AND i.indisprimary
+                        AND n.nspname = c.table_schema
+                        AND t.relname = c.table_name
+                        AND a.attname = c.column_name
                 ) as is_primary_key,
                 coalesce(pgd.description, '') as comment
             FROM
