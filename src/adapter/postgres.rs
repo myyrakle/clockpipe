@@ -724,7 +724,8 @@ impl PostgresConnection {
                 c.is_nullable = 'YES' as nullable,
                 -- information_schema.table_constraints only lists tables the current role owns or holds a
                 -- non-SELECT privilege on, so a SELECT-only replication role would see no primary key.
-                -- pg_catalog.pg_index is readable by every role.
+                -- pg_catalog.pg_index is readable by every role. Only the first indnkeyatts entries of indkey are
+                -- key columns; the rest are INCLUDE columns.
                 EXISTS(
                     SELECT 1
                     FROM
@@ -734,7 +735,7 @@ impl PostgresConnection {
                     JOIN
                         pg_catalog.pg_namespace n ON n.oid = t.relnamespace
                     JOIN
-                        pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey)
+                        pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY((string_to_array(i.indkey::text, ' ')::int2[])[1:i.indnkeyatts])
                     WHERE 1=1
                         AND i.indisprimary
                         AND n.nspname = c.table_schema
