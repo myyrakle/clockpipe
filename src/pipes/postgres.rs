@@ -704,6 +704,8 @@ impl PostgresPipe {
                 .list_columns_by_tablename(&table.schema_name, &table.table_name)
                 .await?;
 
+            ensure_primary_key(&table.schema_name, &table.table_name, &postgres_columns)?;
+
             let table_comment = self
                 .postgres_connection
                 .get_comment_from_table(&table.schema_name, &table.table_name)
@@ -1220,6 +1222,23 @@ impl BatchWriteEntry<'_> {
     }
 }
 
+/// CDC batches are deduplicated by primary key. Without one every row in a batch shares the empty key
+/// and all but the last row are silently dropped, so refuse to sync such a table.
+fn ensure_primary_key(
+    schema_name: &str,
+    table_name: &str,
+    columns: &[PostgresColumn],
+) -> Result<(), Errors> {
+    if columns.iter().any(|col| col.is_primary_key) {
+        return Ok(());
+    }
+
+    Err(Errors::PrimaryKeyNotFound(format!(
+        "{schema_name}.{table_name} has no primary key visible to the replication role; \
+         CDC batches would collapse to a single row"
+    )))
+}
+
 fn extract_postgres_primary_key(row: &PostgresCopyRow, columns: &[PostgresColumn]) -> String {
     columns
         .iter()
@@ -1245,6 +1264,33 @@ mod tests {
 
     fn row(cols: Vec<PgOutputValue>) -> PostgresCopyRow {
         PostgresCopyRow { columns: cols }
+    }
+
+    fn column(index: i32, name: &str, is_primary_key: bool) -> PostgresColumn {
+        PostgresColumn {
+            column_index: index,
+            column_name: name.to_string(),
+            data_type: "int8".to_string(),
+            length: 0,
+            nullable: false,
+            is_primary_key,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn ensure_primary_key_accepts_table_with_primary_key() {
+        let columns = vec![column(1, "id", true), column(2, "name", false)];
+        assert!(ensure_primary_key("public", "tasks", &columns).is_ok());
+    }
+
+    #[test]
+    fn ensure_primary_key_rejects_table_without_primary_key() {
+        let columns = vec![column(1, "id", false), column(2, "name", false)];
+        assert!(matches!(
+            ensure_primary_key("public", "tasks", &columns),
+            Err(Errors::PrimaryKeyNotFound(_))
+        ));
     }
 
     #[test]
