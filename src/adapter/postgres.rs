@@ -631,7 +631,22 @@ impl PostgresConnection {
     pub async fn create_replication_slot(&self, slot_name: &str) -> errors::Result<()> {
         log::debug!("Creating replication slot: {slot_name}");
 
-        sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput');")
+        let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                errors::Errors::ReplicationCreateFailed(format!(
+                    "Failed to read PostgreSQL version: {e}"
+                ))
+            })?;
+
+        // PostgreSQL 17 added the failover argument for standby slot synchronization.
+        let create_slot = if version >= 170000 {
+            "SELECT pg_create_logical_replication_slot($1, 'pgoutput', failover => true)"
+        } else {
+            "SELECT pg_create_logical_replication_slot($1, 'pgoutput')"
+        };
+        sqlx::query(create_slot)
             .bind(slot_name)
             .execute(&self.pool)
             .await
