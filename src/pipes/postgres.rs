@@ -212,7 +212,7 @@ impl IPipe for PostgresPipe {
 
                 if !insert_query.is_empty() {
                     self.clickhouse_connection
-                        .execute_query(&insert_query)
+                        .execute_insert(insert_query)
                         .await
                         .expect("Failed to execute insert query in ClickHouse");
                 }
@@ -234,7 +234,7 @@ impl IPipe for PostgresPipe {
 
                 if !insert_query.is_empty() {
                     self.clickhouse_connection
-                        .execute_query(&insert_query)
+                        .execute_insert(insert_query)
                         .await
                         .expect("Failed to execute insert query in ClickHouse");
                 }
@@ -262,6 +262,7 @@ impl IPipe for PostgresPipe {
         let replication_slot_name = &self.postgres_config.replication_slot_name;
 
         'SYNC_LOOP: loop {
+            let started = std::time::Instant::now();
             // 1. Peek new rows
             let peek_result = self
                 .postgres_connection
@@ -300,7 +301,10 @@ impl IPipe for PostgresPipe {
             let mut batch_delete_queue = HashMap::new();
 
             // 2. Parse peeked rows, group by table and prepare for insert/update/delete
-            for row in peek_result.iter() {
+            let peek_ms = started.elapsed().as_millis();
+            let changes = peek_result.len();
+            let advance_key = peek_result.last().unwrap().lsn.clone();
+            for row in peek_result {
                 let parsed_row = match parse_pg_output(&row.data) {
                     Ok(Some(parsed)) => parsed,
                     Ok(None) => continue,
@@ -444,20 +448,22 @@ impl IPipe for PostgresPipe {
             }
 
             // 3. Insert/Update rows in ClickHouse
-            for (table_name, batch) in batch_insert_queue.iter() {
+            for (table_name, mut batch) in batch_insert_queue {
+                let rows = batch.take_deduplicated_rows();
                 let insert_query = self.generate_insert_query(
                     &self.clickhouse_config,
                     &batch.table_info.clickhouse_columns,
                     &batch.table_info.postgres_columns,
                     &batch.mask_columns,
-                    table_name,
-                    &batch.deduplicated_rows(),
+                    &table_name,
+                    &rows,
                 );
 
+                drop(rows);
                 if !insert_query.is_empty() {
                     if let Err(error) = self
                         .clickhouse_connection
-                        .execute_query(&insert_query)
+                        .execute_insert(insert_query)
                         .await
                     {
                         log::error!("Failed to execute insert query for {table_name}: {error}");
@@ -517,19 +523,21 @@ impl IPipe for PostgresPipe {
             }
 
             // 5. Move cursor for next peek
-            if let Some(last) = peek_result.last() {
-                let advance_key = &last.lsn;
-
-                if let Err(e) = self
-                    .postgres_connection
-                    .advance_replication_slot(replication_slot_name, advance_key)
-                    .await
-                {
-                    log::error!("Error advancing exporter: {e:?}");
-                    continue 'SYNC_LOOP;
-                }
+            let before_advance = started.elapsed().as_millis();
+            if let Err(e) = self
+                .postgres_connection
+                .advance_replication_slot(replication_slot_name, &advance_key)
+                .await
+            {
+                log::error!("Error advancing exporter: {e:?}");
+                continue 'SYNC_LOOP;
             }
 
+            log::info!(
+                "CDC changes={changes} lsn={advance_key} peek_ms={peek_ms} apply_ms={} advance_ms={}",
+                before_advance - peek_ms,
+                started.elapsed().as_millis() - before_advance
+            );
             // 6. Log the changes
             for (table_name, count) in table_log_map.iter() {
                 log::info!(
@@ -884,10 +892,11 @@ async fn resolve_toast_unchanged(
 
     batch_local_fill(&mut batch.rows, &pk_row_indexes, &pk_normalize_temporal);
 
-    let still_unresolved = batch
-        .rows
-        .iter()
-        .any(|r| r.columns.iter().any(|v| matches!(v, PgOutputValue::Unchanged)));
+    let still_unresolved = batch.rows.iter().any(|r| {
+        r.columns
+            .iter()
+            .any(|v| matches!(v, PgOutputValue::Unchanged))
+    });
 
     if still_unresolved && matches!(fallback, Some(ToastFallback::Lookup)) {
         clickhouse_fill(
@@ -1215,8 +1224,8 @@ impl BatchWriteEntry<'_> {
         self.rows.push(row);
     }
 
-    pub fn deduplicated_rows(&self) -> Vec<PostgresCopyRow> {
-        adapter::deduplicate_rows_keeping_last(self.rows.clone(), |row| {
+    fn take_deduplicated_rows(&mut self) -> Vec<PostgresCopyRow> {
+        adapter::deduplicate_rows_keeping_last(std::mem::take(&mut self.rows), |row| {
             extract_postgres_primary_key(row, &self.table_info.postgres_columns)
         })
     }
@@ -1324,10 +1333,7 @@ mod tests {
         let temporal = pk_signature(&r, &indexes, &[true]);
         let raw = pk_signature(&r, &indexes, &[false]);
         assert_eq!(temporal, vec!["T:2025-08-18 05:16:08".to_string()]);
-        assert_eq!(
-            raw,
-            vec!["T:2025-08-18 05:16:08.490845+00".to_string()]
-        );
+        assert_eq!(raw, vec!["T:2025-08-18 05:16:08.490845+00".to_string()]);
     }
 
     #[test]
@@ -1338,10 +1344,7 @@ mod tests {
         let indexes = [0usize];
         let normalize = [true];
         let from_pg = pk_signature(&pg_row, &indexes, &normalize);
-        let from_ch = pk_signature_from_tsv(
-            &[Some("2025-08-18 05:16:08".to_string())],
-            &normalize,
-        );
+        let from_ch = pk_signature_from_tsv(&[Some("2025-08-18 05:16:08".to_string())], &normalize);
         assert_eq!(from_pg, from_ch);
     }
 

@@ -88,3 +88,16 @@ clockpipe run --config-file ./clockpipe-config.json
 ```
 RUST_LOG=debug clockpipe run --config-file ./clockpipe-config.json
 ```
+
+### PostgreSQL CDC over a slow link
+
+Set `CLOCKPIPE_COMPRESS_INSERTS=1` to send PostgreSQL INSERT statements of at least
+64 KiB to ClickHouse using HTTP Content-Encoding zstd. Place the worker near
+PostgreSQL when the link to ClickHouse is slower. The ClickHouse endpoint must
+accept compressed requests directly. This path bypasses HTTP proxy environment
+variables and rejects redirects. Test with a staging endpoint before rollout.
+
+Each completed CDC batch logs the change count, LSN and elapsed milliseconds for
+peek, apply and slot advance. Compressed requests also log the SQL and compressed
+body sizes. Compare the confirmed LSN with the current WAL position over time.
+To disable compression, remove the environment variable and restart the worker.

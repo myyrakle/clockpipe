@@ -5,6 +5,7 @@ use crate::{adapter::IntoClickhouseValue, errors};
 #[derive(Clone)]
 pub struct ClickhouseConnection {
     client: clickhouse::Client,
+    compressed: Option<(reqwest::Client, crate::config::ClickHouseConnectionConfig)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, clickhouse::Row)]
@@ -206,7 +207,17 @@ impl ClickhouseConnection {
             config.port
         );
 
-        ClickhouseConnection { client }
+        let compressed =
+            (std::env::var("CLOCKPIPE_COMPRESS_INSERTS").as_deref() == Ok("1")).then(|| {
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(300))
+                    .build()
+                    .expect("ClickHouse HTTP client");
+                (http, config.clone())
+            });
+        ClickhouseConnection { client, compressed }
     }
 
     pub async fn ping(&self) -> errors::Result<()> {
@@ -253,6 +264,54 @@ impl ClickhouseConnection {
         Ok(result)
     }
 
+    /// Send the original SQL bytes, before escaping placeholders for the query builder.
+    pub async fn execute_insert(&self, sql: String) -> errors::Result<()> {
+        let Some((http, config)) = &self.compressed else {
+            return self.execute_query(&sql).await;
+        };
+        if sql.len() < 64 * 1024 {
+            return self.execute_query(&sql).await;
+        }
+
+        let raw_bytes = sql.len();
+        let body = tokio::task::spawn_blocking(move || zstd::stream::encode_all(sql.as_bytes(), 1))
+            .await
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Compression task: {e}")))?
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Compression: {e}")))?;
+        let wire_bytes = body.len();
+        let scheme = if config.secure { "https" } else { "http" };
+        let response = http
+            .post(format!("{scheme}://{}:{}/", config.host, config.port))
+            .query(&[
+                ("database", config.database.as_str()),
+                ("wait_end_of_query", "1"),
+            ])
+            .basic_auth(&config.username, Some(&config.password))
+            .header("Content-Encoding", "zstd")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("INSERT transport: {e}")))?;
+        let status = response.status();
+        let exception = response
+            .headers()
+            .contains_key("x-clickhouse-exception-code");
+        let result = response
+            .bytes()
+            .await
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("INSERT response: {e}")))?;
+        // INSERT without RETURNING must produce no data. A late server error can
+        // arrive in the body after the HTTP status has already been sent.
+        if !status.is_success() || exception || !result.is_empty() {
+            return Err(errors::Errors::DatabaseQueryError(format!(
+                "ClickHouse INSERT failed ({status}, {} response bytes)",
+                result.len()
+            )));
+        }
+        log::info!("ClickHouse INSERT raw_bytes={raw_bytes} wire_bytes={wire_bytes}");
+        Ok(())
+    }
+
     pub async fn execute_query(&self, query: &str) -> errors::Result<()> {
         let query = query.replace("?", "??");
 
@@ -289,10 +348,7 @@ impl ClickhouseConnection {
     /// Runs an arbitrary SELECT and returns rows as `Vec<Vec<Option<String>>>`.
     /// The query must emit `TabSeparated`-compatible columns (typically wrapped
     /// with `toString(...)`); `\N` is decoded as NULL, TSV escapes are unescaped.
-    pub async fn fetch_string_rows(
-        &self,
-        query: &str,
-    ) -> errors::Result<Vec<Vec<Option<String>>>> {
+    pub async fn fetch_string_rows(&self, query: &str) -> errors::Result<Vec<Vec<Option<String>>>> {
         let mut cursor = self
             .client
             .query(query)
@@ -385,5 +441,43 @@ mod tests {
     #[test]
     fn unescape_tsv_cell_handles_trailing_backslash() {
         assert_eq!(unescape_tsv_cell("x\\"), Some("x\\".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod compressed_insert_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires local ClickHouse with cp_test(s String)"]
+    async fn compressed_insert_roundtrip() {
+        let config = crate::config::ClickHouseConnectionConfig {
+            host: "127.0.0.1".into(),
+            port: 18192,
+            secure: false,
+            database: "default".into(),
+            username: "default".into(),
+            password: std::env::var("TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        };
+        let ch = ClickhouseConnection::new(&config);
+        assert!(ch.compressed.is_some());
+        let value = "한글?🥇".repeat(12000);
+        ch.execute_insert(format!("INSERT INTO cp_test VALUES ('{value}')"))
+            .await
+            .unwrap();
+        let actual = ch
+            .client
+            .query("SELECT s FROM cp_test LIMIT 1")
+            .fetch_one::<String>()
+            .await
+            .unwrap();
+        assert_eq!(actual, value);
+        assert!(
+            ch.execute_insert(format!(
+                "INSERT INTO cp_test (unknown_column) VALUES ('{value}')"
+            ))
+            .await
+            .is_err()
+        );
     }
 }
