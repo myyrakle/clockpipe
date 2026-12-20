@@ -5,6 +5,7 @@ use crate::{adapter::IntoClickhouseValue, errors};
 #[derive(Clone)]
 pub struct ClickhouseConnection {
     client: clickhouse::Client,
+    compressed: Option<(reqwest::Client, crate::config::ClickHouseConnectionConfig)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, clickhouse::Row)]
@@ -206,7 +207,19 @@ impl ClickhouseConnection {
             config.port
         );
 
-        ClickhouseConnection { client }
+        let compressed =
+            (std::env::var("CLOCKPIPE_COMPRESS_INSERTS").as_deref() == Ok("1")).then(|| {
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    // No request timeout, matching the default client: a long INSERT
+                    // must not fail on this path when it would succeed on the other.
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .expect("ClickHouse HTTP client");
+                (http, config.clone())
+            });
+        ClickhouseConnection { client, compressed }
     }
 
     pub async fn ping(&self) -> errors::Result<()> {
@@ -217,6 +230,25 @@ impl ClickhouseConnection {
             .map_err(|e| {
                 crate::errors::Errors::DatabasePingError(format!("Failed to ping ClickHouse: {e}"))
             })?;
+
+        // Fail at startup, before the initial copy writes anything, if the endpoint
+        // rejects compressed requests, redirects or needs a proxy.
+        if let Some((http, config)) = &self.compressed {
+            let body = zstd::stream::encode_all("SELECT 1".as_bytes(), 1)
+                .map_err(|e| errors::Errors::DatabasePingError(format!("Compression: {e}")))?;
+            let result = Self::send_compressed(http, config, body)
+                .await
+                .map_err(|e| {
+                    errors::Errors::DatabasePingError(format!(
+                        "Compressed ClickHouse request failed: {e}"
+                    ))
+                })?;
+            if result != b"1\n" {
+                return Err(errors::Errors::DatabasePingError(
+                    "Compressed ClickHouse request returned an unexpected response".into(),
+                ));
+            }
+        }
 
         Ok(())
     }
@@ -251,6 +283,70 @@ impl ClickhouseConnection {
             })?;
 
         Ok(result)
+    }
+
+    /// Send the original SQL bytes, before escaping placeholders for the query builder.
+    pub async fn execute_insert(&self, sql: String) -> errors::Result<()> {
+        let Some((http, config)) = &self.compressed else {
+            return self.execute_query(&sql).await;
+        };
+        if sql.len() < 64 * 1024 {
+            return self.execute_query(&sql).await;
+        }
+
+        let raw_bytes = sql.len();
+        let body = tokio::task::spawn_blocking(move || zstd::stream::encode_all(sql.as_bytes(), 1))
+            .await
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Compression task: {e}")))?
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Compression: {e}")))?;
+        let wire_bytes = body.len();
+        let result = Self::send_compressed(http, config, body).await?;
+        // INSERT without RETURNING must produce no data. A late server error can
+        // arrive in the body after the HTTP status has already been sent.
+        if !result.is_empty() {
+            return Err(errors::Errors::DatabaseQueryError(format!(
+                "ClickHouse INSERT failed ({} response bytes)",
+                result.len()
+            )));
+        }
+        log::info!("ClickHouse INSERT raw_bytes={raw_bytes} wire_bytes={wire_bytes}");
+        Ok(())
+    }
+
+    /// POST a zstd-compressed SQL body and return the response body.
+    async fn send_compressed(
+        http: &reqwest::Client,
+        config: &crate::config::ClickHouseConnectionConfig,
+        body: Vec<u8>,
+    ) -> errors::Result<Vec<u8>> {
+        let scheme = if config.secure { "https" } else { "http" };
+        let response = http
+            .post(format!("{scheme}://{}:{}/", config.host, config.port))
+            .query(&[
+                ("database", config.database.as_str()),
+                ("wait_end_of_query", "1"),
+            ])
+            .basic_auth(&config.username, Some(&config.password))
+            .header("Content-Encoding", "zstd")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Request transport: {e}")))?;
+        let status = response.status();
+        let exception = response
+            .headers()
+            .contains_key("x-clickhouse-exception-code");
+        let result = response
+            .bytes()
+            .await
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Request response: {e}")))?;
+        if !status.is_success() || exception {
+            return Err(errors::Errors::DatabaseQueryError(format!(
+                "ClickHouse request failed ({status}, {} response bytes)",
+                result.len()
+            )));
+        }
+        Ok(result.to_vec())
     }
 
     pub async fn execute_query(&self, query: &str) -> errors::Result<()> {
@@ -289,10 +385,7 @@ impl ClickhouseConnection {
     /// Runs an arbitrary SELECT and returns rows as `Vec<Vec<Option<String>>>`.
     /// The query must emit `TabSeparated`-compatible columns (typically wrapped
     /// with `toString(...)`); `\N` is decoded as NULL, TSV escapes are unescaped.
-    pub async fn fetch_string_rows(
-        &self,
-        query: &str,
-    ) -> errors::Result<Vec<Vec<Option<String>>>> {
+    pub async fn fetch_string_rows(&self, query: &str) -> errors::Result<Vec<Vec<Option<String>>>> {
         let mut cursor = self
             .client
             .query(query)
@@ -341,7 +434,87 @@ impl ClickhouseConnection {
 
         Ok(())
     }
+
+    pub async fn ensure_copy_state_table(&self, database_name: &str) -> errors::Result<()> {
+        let query = format!(
+            "CREATE TABLE IF NOT EXISTS {database_name}.{COPY_STATE_TABLE} (
+                table_name String,
+                in_progress UInt8,
+                updated_at DateTime64(6) DEFAULT now64(6)
+            ) ENGINE = ReplacingMergeTree(updated_at)
+            ORDER BY table_name
+            COMMENT 'clockpipe initial copy state'"
+        );
+
+        self.execute_query(&query).await
+    }
+
+    /// Whether an initial copy into this table started and never completed.
+    pub async fn copy_in_progress(
+        &self,
+        database_name: &str,
+        table_name: &str,
+    ) -> errors::Result<bool> {
+        let in_progress: u8 = self
+            .client
+            .query(&format!(
+                "SELECT argMax(in_progress, updated_at) FROM {database_name}.{COPY_STATE_TABLE} WHERE table_name = ?"
+            ))
+            .bind(table_name)
+            .fetch_one()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to read copy state for {database_name}.{table_name}: {e}"
+                ))
+            })?;
+
+        Ok(in_progress == 1)
+    }
+
+    pub async fn set_copy_in_progress(
+        &self,
+        database_name: &str,
+        table_name: &str,
+        in_progress: bool,
+    ) -> errors::Result<()> {
+        self.client
+            .query(&format!(
+                "INSERT INTO {database_name}.{COPY_STATE_TABLE} (table_name, in_progress) VALUES (?, ?)"
+            ))
+            .bind(table_name)
+            .bind(in_progress as u8)
+            .execute()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to write copy state for {database_name}.{table_name}: {e}"
+                ))
+            })
+    }
+
+    /// Returns whether the initial copy must run for this table.
+    /// A table whose previous copy did not complete is truncated so the copy
+    /// restarts from scratch. A non-empty table with no unfinished copy is
+    /// treated as already copied.
+    pub async fn prepare_initial_copy(
+        &self,
+        database_name: &str,
+        table_name: &str,
+    ) -> errors::Result<bool> {
+        if self.copy_in_progress(database_name, table_name).await? {
+            log::warn!(
+                "Previous initial copy into {database_name}.{table_name} did not complete. Truncating and copying again."
+            );
+            self.truncate_table(database_name, table_name).await?;
+            return Ok(true);
+        }
+
+        Ok(!self.table_is_not_empty(database_name, table_name).await?)
+    }
 }
+
+const COPY_STATE_TABLE: &str = "_clockpipe_copy_state";
 
 #[cfg(test)]
 mod tests {
@@ -385,5 +558,44 @@ mod tests {
     #[test]
     fn unescape_tsv_cell_handles_trailing_backslash() {
         assert_eq!(unescape_tsv_cell("x\\"), Some("x\\".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod compressed_insert_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires local ClickHouse with cp_test(s String)"]
+    async fn compressed_insert_roundtrip() {
+        let config = crate::config::ClickHouseConnectionConfig {
+            host: "127.0.0.1".into(),
+            port: 18192,
+            secure: false,
+            database: "default".into(),
+            username: "default".into(),
+            password: std::env::var("TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        };
+        let ch = ClickhouseConnection::new(&config);
+        assert!(ch.compressed.is_some());
+        ch.ping().await.unwrap();
+        let value = "한글?🥇".repeat(12000);
+        ch.execute_insert(format!("INSERT INTO cp_test VALUES ('{value}')"))
+            .await
+            .unwrap();
+        let actual = ch
+            .client
+            .query("SELECT s FROM cp_test LIMIT 1")
+            .fetch_one::<String>()
+            .await
+            .unwrap();
+        assert_eq!(actual, value);
+        assert!(
+            ch.execute_insert(format!(
+                "INSERT INTO cp_test (unknown_column) VALUES ('{value}')"
+            ))
+            .await
+            .is_err()
+        );
     }
 }

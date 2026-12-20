@@ -873,7 +873,7 @@ impl PostgresConnection {
         &self,
         schema_name: &str,
         table_name: &str,
-    ) -> errors::Result<tokio::sync::mpsc::Receiver<Vec<PostgresCopyRow>>> {
+    ) -> errors::Result<tokio::sync::mpsc::Receiver<errors::Result<Vec<PostgresCopyRow>>>> {
         let query = format!("COPY (SELECT * FROM {schema_name}.{table_name}) TO STDOUT");
 
         log::debug!("Executing COPY TO STDOUT query: {query}");
@@ -909,8 +909,14 @@ impl PostgresConnection {
                 let bytes = match chunk {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        log::error!("Error reading COPY data for table {table_name}: {error}");
-                        break;
+                        // Report the failure so the caller does not treat a partial
+                        // copy as complete.
+                        let _ = sender
+                            .send(Err(errors::Errors::CopyTableFailed(format!(
+                                "Error reading COPY data for table {table_name}: {error}"
+                            ))))
+                            .await;
+                        return;
                     }
                 };
 
@@ -922,7 +928,7 @@ impl PostgresConnection {
                 );
 
                 sender
-                    .send(rows)
+                    .send(Ok(rows))
                     .await
                     .map_err(|e| {
                         errors::Errors::CopyTableFailed(format!(

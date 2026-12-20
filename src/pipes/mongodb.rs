@@ -100,6 +100,11 @@ impl IPipe for MongoDBPipe {
     async fn first_sync(&self) {
         log::info!("Starting initial sync...");
 
+        self.clickhouse_connection
+            .ensure_copy_state_table(&self.clickhouse_config.connection.database)
+            .await
+            .expect("Failed to create copy state table in ClickHouse");
+
         // 1. For each table in MongoDB config
         for collection in &self.mongodb_config.collections {
             let clickhouse_database_name = &self.clickhouse_config.connection.database;
@@ -115,19 +120,24 @@ impl IPipe for MongoDBPipe {
                 continue;
             }
 
-            // 3. Check if table is not empty in ClickHouse
-            // If not empty, skip the initial sync for this table
-            if self
+            // 3. Skip collections already copied. A table left half-copied by a
+            // failed run is truncated and copied again.
+            if !self
                 .clickhouse_connection
-                .table_is_not_empty(clickhouse_database_name, mongodb_collection_name)
+                .prepare_initial_copy(clickhouse_database_name, mongodb_collection_name)
                 .await
-                .expect("Failed to check if table exists")
+                .expect("Failed to check initial copy state")
             {
                 log::debug!(
                     "Collection {mongodb_collection_name} already exists in ClickHouse, skipping initial sync.",
                 );
                 continue;
             }
+
+            self.clickhouse_connection
+                .set_copy_in_progress(clickhouse_database_name, mongodb_collection_name, true)
+                .await
+                .expect("Failed to record initial copy start");
 
             // 4. get total row count in MongoDB collection (for progress logging only)
             let total_count =
@@ -158,7 +168,7 @@ impl IPipe for MongoDBPipe {
             // 6. Receive copied rows in batches and insert into ClickHouse
             let mut rows = Vec::new();
             while let Some(row) = copy_receiver.recv().await {
-                rows.push(row);
+                rows.push(row.expect("Failed to read copied documents from MongoDB"));
 
                 // If buffer size is less than threshold, continue accumulating
                 if rows.len() < self.config.copy_batch_size {
@@ -237,6 +247,11 @@ impl IPipe for MongoDBPipe {
             }
 
             logger.clean();
+
+            self.clickhouse_connection
+                .set_copy_in_progress(clickhouse_database_name, mongodb_collection_name, false)
+                .await
+                .expect("Failed to record initial copy completion");
 
             log::info!(
                 "Copy completed for collection {mongodb_collection_name} ({processed_rows} rows)"

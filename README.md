@@ -81,6 +81,8 @@ clockpipe run --config-file ./clockpipe-config.json
     ]
 ```
 
+- The initial copy state is stored in the `_clockpipe_copy_state` table in the target ClickHouse database. If the worker stops before a table's copy completes, the next start truncates that ClickHouse table and copies it again. A non-empty table without an unfinished copy is treated as already copied. Copies interrupted before this table existed cannot be detected.
+
 ## ETC
 
 - You can also adjust the log level. You can set values such as error, warn, info, and debug to the "RUST_LOG" environment variable.
@@ -88,3 +90,16 @@ clockpipe run --config-file ./clockpipe-config.json
 ```
 RUST_LOG=debug clockpipe run --config-file ./clockpipe-config.json
 ```
+
+### PostgreSQL CDC over a slow link
+
+Set `CLOCKPIPE_COMPRESS_INSERTS=1` to send PostgreSQL INSERT statements of at least
+64 KiB to ClickHouse using HTTP Content-Encoding zstd. Place the worker near
+PostgreSQL when the link to ClickHouse is slower. The ClickHouse endpoint must
+accept compressed requests directly. This path bypasses HTTP proxy environment
+variables and rejects redirects. Test with a staging endpoint before rollout.
+
+Each completed CDC batch logs the change count, LSN and elapsed milliseconds for
+peek, apply and slot advance. Compressed requests also log the SQL and compressed
+body sizes. Compare the confirmed LSN with the current WAL position over time.
+To disable compression, remove the environment variable and restart the worker.
