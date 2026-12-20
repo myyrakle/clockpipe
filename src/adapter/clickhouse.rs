@@ -212,7 +212,9 @@ impl ClickhouseConnection {
                 let http = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .no_proxy()
-                    .timeout(std::time::Duration::from_secs(300))
+                    // No request timeout, matching the default client: a long INSERT
+                    // must not fail on this path when it would succeed on the other.
+                    .connect_timeout(std::time::Duration::from_secs(10))
                     .build()
                     .expect("ClickHouse HTTP client");
                 (http, config.clone())
@@ -228,6 +230,25 @@ impl ClickhouseConnection {
             .map_err(|e| {
                 crate::errors::Errors::DatabasePingError(format!("Failed to ping ClickHouse: {e}"))
             })?;
+
+        // Fail at startup, before the initial copy writes anything, if the endpoint
+        // rejects compressed requests, redirects or needs a proxy.
+        if let Some((http, config)) = &self.compressed {
+            let body = zstd::stream::encode_all("SELECT 1".as_bytes(), 1)
+                .map_err(|e| errors::Errors::DatabasePingError(format!("Compression: {e}")))?;
+            let result = Self::send_compressed(http, config, body)
+                .await
+                .map_err(|e| {
+                    errors::Errors::DatabasePingError(format!(
+                        "Compressed ClickHouse request failed: {e}"
+                    ))
+                })?;
+            if result != b"1\n" {
+                return Err(errors::Errors::DatabasePingError(
+                    "Compressed ClickHouse request returned an unexpected response".into(),
+                ));
+            }
+        }
 
         Ok(())
     }
@@ -279,6 +300,25 @@ impl ClickhouseConnection {
             .map_err(|e| errors::Errors::DatabaseQueryError(format!("Compression task: {e}")))?
             .map_err(|e| errors::Errors::DatabaseQueryError(format!("Compression: {e}")))?;
         let wire_bytes = body.len();
+        let result = Self::send_compressed(http, config, body).await?;
+        // INSERT without RETURNING must produce no data. A late server error can
+        // arrive in the body after the HTTP status has already been sent.
+        if !result.is_empty() {
+            return Err(errors::Errors::DatabaseQueryError(format!(
+                "ClickHouse INSERT failed ({} response bytes)",
+                result.len()
+            )));
+        }
+        log::info!("ClickHouse INSERT raw_bytes={raw_bytes} wire_bytes={wire_bytes}");
+        Ok(())
+    }
+
+    /// POST a zstd-compressed SQL body and return the response body.
+    async fn send_compressed(
+        http: &reqwest::Client,
+        config: &crate::config::ClickHouseConnectionConfig,
+        body: Vec<u8>,
+    ) -> errors::Result<Vec<u8>> {
         let scheme = if config.secure { "https" } else { "http" };
         let response = http
             .post(format!("{scheme}://{}:{}/", config.host, config.port))
@@ -291,7 +331,7 @@ impl ClickhouseConnection {
             .body(body)
             .send()
             .await
-            .map_err(|e| errors::Errors::DatabaseQueryError(format!("INSERT transport: {e}")))?;
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Request transport: {e}")))?;
         let status = response.status();
         let exception = response
             .headers()
@@ -299,17 +339,14 @@ impl ClickhouseConnection {
         let result = response
             .bytes()
             .await
-            .map_err(|e| errors::Errors::DatabaseQueryError(format!("INSERT response: {e}")))?;
-        // INSERT without RETURNING must produce no data. A late server error can
-        // arrive in the body after the HTTP status has already been sent.
-        if !status.is_success() || exception || !result.is_empty() {
+            .map_err(|e| errors::Errors::DatabaseQueryError(format!("Request response: {e}")))?;
+        if !status.is_success() || exception {
             return Err(errors::Errors::DatabaseQueryError(format!(
-                "ClickHouse INSERT failed ({status}, {} response bytes)",
+                "ClickHouse request failed ({status}, {} response bytes)",
                 result.len()
             )));
         }
-        log::info!("ClickHouse INSERT raw_bytes={raw_bytes} wire_bytes={wire_bytes}");
-        Ok(())
+        Ok(result.to_vec())
     }
 
     pub async fn execute_query(&self, query: &str) -> errors::Result<()> {
@@ -461,6 +498,7 @@ mod compressed_insert_tests {
         };
         let ch = ClickhouseConnection::new(&config);
         assert!(ch.compressed.is_some());
+        ch.ping().await.unwrap();
         let value = "한글?🥇".repeat(12000);
         ch.execute_insert(format!("INSERT INTO cp_test VALUES ('{value}')"))
             .await
