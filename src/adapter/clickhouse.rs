@@ -434,7 +434,87 @@ impl ClickhouseConnection {
 
         Ok(())
     }
+
+    pub async fn ensure_copy_state_table(&self, database_name: &str) -> errors::Result<()> {
+        let query = format!(
+            "CREATE TABLE IF NOT EXISTS {database_name}.{COPY_STATE_TABLE} (
+                table_name String,
+                in_progress UInt8,
+                updated_at DateTime64(6) DEFAULT now64(6)
+            ) ENGINE = ReplacingMergeTree(updated_at)
+            ORDER BY table_name
+            COMMENT 'clockpipe initial copy state'"
+        );
+
+        self.execute_query(&query).await
+    }
+
+    /// Whether an initial copy into this table started and never completed.
+    pub async fn copy_in_progress(
+        &self,
+        database_name: &str,
+        table_name: &str,
+    ) -> errors::Result<bool> {
+        let in_progress: u8 = self
+            .client
+            .query(&format!(
+                "SELECT argMax(in_progress, updated_at) FROM {database_name}.{COPY_STATE_TABLE} WHERE table_name = ?"
+            ))
+            .bind(table_name)
+            .fetch_one()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to read copy state for {database_name}.{table_name}: {e}"
+                ))
+            })?;
+
+        Ok(in_progress == 1)
+    }
+
+    pub async fn set_copy_in_progress(
+        &self,
+        database_name: &str,
+        table_name: &str,
+        in_progress: bool,
+    ) -> errors::Result<()> {
+        self.client
+            .query(&format!(
+                "INSERT INTO {database_name}.{COPY_STATE_TABLE} (table_name, in_progress) VALUES (?, ?)"
+            ))
+            .bind(table_name)
+            .bind(in_progress as u8)
+            .execute()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to write copy state for {database_name}.{table_name}: {e}"
+                ))
+            })
+    }
+
+    /// Returns whether the initial copy must run for this table.
+    /// A table whose previous copy did not complete is truncated so the copy
+    /// restarts from scratch. A non-empty table with no unfinished copy is
+    /// treated as already copied.
+    pub async fn prepare_initial_copy(
+        &self,
+        database_name: &str,
+        table_name: &str,
+    ) -> errors::Result<bool> {
+        if self.copy_in_progress(database_name, table_name).await? {
+            log::warn!(
+                "Previous initial copy into {database_name}.{table_name} did not complete. Truncating and copying again."
+            );
+            self.truncate_table(database_name, table_name).await?;
+            return Ok(true);
+        }
+
+        Ok(!self.table_is_not_empty(database_name, table_name).await?)
+    }
 }
+
+const COPY_STATE_TABLE: &str = "_clockpipe_copy_state";
 
 #[cfg(test)]
 mod tests {

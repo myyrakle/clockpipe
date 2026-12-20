@@ -126,6 +126,12 @@ impl IPipe for PostgresPipe {
     async fn first_sync(&self) {
         log::info!("Starting initial sync...");
 
+        let clickhouse_database = &self.clickhouse_config.connection.database;
+        self.clickhouse_connection
+            .ensure_copy_state_table(clickhouse_database)
+            .await
+            .expect("Failed to create copy state table in ClickHouse");
+
         // 1. For each table in Postgres config
         for table in &self.postgres_config.tables {
             let schema_name = &table.schema_name;
@@ -146,22 +152,24 @@ impl IPipe for PostgresPipe {
                 continue;
             }
 
-            // 3. Check if table is not empty in ClickHouse
-            // If not empty, skip the initial sync for this table
-            if self
+            // 3. Skip tables already copied. A table left half-copied by a failed
+            // run is truncated and copied again.
+            if !self
                 .clickhouse_connection
-                .table_is_not_empty(
-                    &self.clickhouse_config.connection.database,
-                    &table.table_name,
-                )
+                .prepare_initial_copy(clickhouse_database, table_name)
                 .await
-                .expect("Failed to check if table exists")
+                .expect("Failed to check initial copy state")
             {
                 log::info!(
                     "Table {schema_name}.{table_name} already exists in ClickHouse, skipping initial sync.",
                 );
                 continue;
             }
+
+            self.clickhouse_connection
+                .set_copy_in_progress(clickhouse_database, table_name, true)
+                .await
+                .expect("Failed to record initial copy start");
 
             // 4. get total row count in Postgres table (for progress logging only)
             let total_count =
@@ -191,7 +199,7 @@ impl IPipe for PostgresPipe {
             // 6. Receive copied rows in batches and insert into ClickHouse
             let mut rows = Vec::new();
             while let Some(row_chunks) = copy_receiver.recv().await {
-                rows.extend(row_chunks);
+                rows.extend(row_chunks.expect("Failed to read copied rows from Postgres"));
 
                 // If buffer size is less than threshold, continue accumulating
                 if rows.len() < self.config.copy_batch_size {
@@ -243,6 +251,11 @@ impl IPipe for PostgresPipe {
             }
 
             logger.clean();
+
+            self.clickhouse_connection
+                .set_copy_in_progress(clickhouse_database, table_name, false)
+                .await
+                .expect("Failed to record initial copy completion");
 
             log::info!(
                 "Copy completed for table {schema_name}.{table_name} ({processed_rows} rows)"

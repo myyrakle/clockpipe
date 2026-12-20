@@ -111,7 +111,7 @@ impl MongoDBConnection {
         &self,
         database_name: &str,
         collection_name: &str,
-    ) -> errors::Result<tokio::sync::mpsc::Receiver<MongoDBCopyRow>> {
+    ) -> errors::Result<tokio::sync::mpsc::Receiver<errors::Result<MongoDBCopyRow>>> {
         let database = self.client.database(database_name);
         let collection = database.collection::<Document>(collection_name);
 
@@ -134,8 +134,14 @@ impl MongoDBConnection {
             while let Some(doc) = cursor.next().await {
                 match doc {
                     Err(e) => {
-                        log::error!("Failed to fetch document: {}", e);
-                        continue;
+                        // Report the failure so the caller does not treat a partial
+                        // copy as complete.
+                        let _ = sender
+                            .send(Err(errors::Errors::CopyTableFailed(format!(
+                                "Failed to fetch document: {e}"
+                            ))))
+                            .await;
+                        break;
                     }
                     Ok(doc) => {
                         let copy_row = MongoDBCopyRow {
@@ -148,7 +154,7 @@ impl MongoDBConnection {
                                 .collect(),
                         };
 
-                        if let Err(e) = sender.send(copy_row).await {
+                        if let Err(e) = sender.send(Ok(copy_row)).await {
                             log::error!("Failed to send document: {}", e);
                             break;
                         }
