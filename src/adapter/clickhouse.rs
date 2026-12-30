@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{adapter::IntoClickhouseValue, errors};
+use crate::{adapter::IntoClickhouseValue, config::ClickHouseDeleteMode, errors};
 
 #[derive(Clone)]
 pub struct ClickhouseConnection {
@@ -191,6 +191,79 @@ fn unescape_tsv_cell(cell: &str) -> Option<String> {
     Some(out)
 }
 
+/// ClickHouse server version, `major.minor` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClickhouseVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl ClickhouseVersion {
+    /// Parses the leading `major.minor` of a `version()` string such as `26.5.4.21`.
+    pub fn parse(version: &str) -> Option<ClickhouseVersion> {
+        let mut parts = version.trim().split('.');
+        let mut next_number = || -> Option<u32> {
+            let part = parts.next()?;
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        };
+
+        Some(ClickhouseVersion {
+            major: next_number()?,
+            minor: next_number()?,
+        })
+    }
+}
+
+impl std::fmt::Display for ClickhouseVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// Oldest server version that supports the delete mode.
+/// `lightweight_update` needs 25.8: in 25.7 lightweight updates were experimental and gated
+/// behind `allow_experimental_lightweight_update`.
+pub fn minimum_version(mode: ClickHouseDeleteMode) -> Option<ClickhouseVersion> {
+    match mode {
+        ClickHouseDeleteMode::Mutation => None,
+        ClickHouseDeleteMode::LightweightDelete => Some(ClickhouseVersion {
+            major: 23,
+            minor: 3,
+        }),
+        ClickHouseDeleteMode::LightweightUpdate => Some(ClickhouseVersion {
+            major: 25,
+            minor: 8,
+        }),
+    }
+}
+
+/// Picks the delete mode to actually use: the requested one if the server supports it,
+/// otherwise the next weaker one (`lightweight_update` -> `lightweight_delete` -> `mutation`).
+/// An unknown version falls back to `mutation`.
+pub fn resolve_delete_mode(
+    requested: ClickHouseDeleteMode,
+    version: Option<ClickhouseVersion>,
+) -> ClickHouseDeleteMode {
+    use ClickHouseDeleteMode::*;
+
+    let candidates: &[ClickHouseDeleteMode] = match requested {
+        LightweightUpdate => &[LightweightUpdate, LightweightDelete, Mutation],
+        LightweightDelete => &[LightweightDelete, Mutation],
+        Mutation => &[Mutation],
+    };
+
+    candidates
+        .iter()
+        .copied()
+        .find(|mode| match (minimum_version(*mode), version) {
+            (None, _) => true,
+            (Some(minimum), Some(version)) => version >= minimum,
+            (Some(_), None) => false,
+        })
+        .unwrap_or(Mutation)
+}
+
 impl ClickhouseConnection {
     pub fn new(config: &crate::config::ClickHouseConnectionConfig) -> Self {
         let scheme = if config.secure { "https" } else { "http" };
@@ -251,6 +324,18 @@ impl ClickhouseConnection {
         }
 
         Ok(())
+    }
+
+    pub async fn server_version(&self) -> errors::Result<String> {
+        self.client
+            .query("SELECT version()")
+            .fetch_one::<String>()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to read ClickHouse version: {e}"
+                ))
+            })
     }
 
     pub async fn list_columns_by_tablename(
@@ -518,7 +603,39 @@ const COPY_STATE_TABLE: &str = "_clockpipe_copy_state";
 
 #[cfg(test)]
 mod tests {
-    use super::unescape_tsv_cell;
+    use super::*;
+
+    #[test]
+    fn version_parse_reads_major_minor() {
+        assert_eq!(
+            ClickhouseVersion::parse("26.5.4.21"),
+            Some(ClickhouseVersion { major: 26, minor: 5 })
+        );
+        assert_eq!(
+            ClickhouseVersion::parse("25.8"),
+            Some(ClickhouseVersion { major: 25, minor: 8 })
+        );
+        assert_eq!(
+            ClickhouseVersion::parse("24.3.1.2-lts"),
+            Some(ClickhouseVersion { major: 24, minor: 3 })
+        );
+        assert_eq!(ClickhouseVersion::parse("abc"), None);
+        assert_eq!(ClickhouseVersion::parse("26"), None);
+    }
+
+    #[test]
+    fn resolve_delete_mode_steps_down_by_version() {
+        use ClickHouseDeleteMode::*;
+        let v = |major, minor| Some(ClickhouseVersion { major, minor });
+        assert_eq!(resolve_delete_mode(LightweightUpdate, v(26, 5)), LightweightUpdate);
+        assert_eq!(resolve_delete_mode(LightweightUpdate, v(25, 8)), LightweightUpdate);
+        assert_eq!(resolve_delete_mode(LightweightUpdate, v(25, 7)), LightweightDelete);
+        assert_eq!(resolve_delete_mode(LightweightUpdate, v(23, 2)), Mutation);
+        assert_eq!(resolve_delete_mode(LightweightDelete, v(23, 3)), LightweightDelete);
+        assert_eq!(resolve_delete_mode(LightweightDelete, v(22, 8)), Mutation);
+        assert_eq!(resolve_delete_mode(LightweightUpdate, None), Mutation);
+        assert_eq!(resolve_delete_mode(Mutation, v(26, 5)), Mutation);
+    }
 
     #[test]
     fn unescape_tsv_cell_decodes_null_sentinel() {
