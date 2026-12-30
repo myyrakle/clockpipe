@@ -310,6 +310,41 @@ pub async fn resolve_effective_delete_mode(
     effective
 }
 
+/// Finds the tables that must keep using mutations under a lightweight delete mode: tables with
+/// projections, on which ClickHouse rejects `DELETE FROM`. A failed lookup is logged and treated as
+/// "no projections".
+pub async fn find_mutation_fallback_tables(
+    connection: &ClickhouseConnection,
+    config: &ClickHouseConfig,
+    table_names: &[String],
+) -> std::collections::HashSet<String> {
+    if config.delete_mode == ClickHouseDeleteMode::Mutation {
+        return Default::default();
+    }
+
+    let database = &config.connection.database;
+
+    let projection_tables = match connection.tables_with_projections(database).await {
+        Ok(tables) => tables,
+        Err(error) => {
+            log::warn!("Could not read projections in {database} ({error}); assuming none");
+            return Default::default();
+        }
+    };
+
+    table_names
+        .iter()
+        .filter(|table| projection_tables.contains(*table))
+        .inspect(|table| {
+            log::warn!(
+                "{database}.{table} has projections; using Mutation for its deletes instead of {:?}",
+                config.delete_mode
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 /// With `lightweight_update`, makes sure each table has the block number/offset columns.
 /// Missing ones are enabled when `auto_enable_lightweight_update_settings` is on, otherwise only
 /// reported. Failures are logged and skipped: such a table still works, as a lightweight mutation.
@@ -325,6 +360,10 @@ pub async fn ensure_lightweight_update_settings(
     let database = &config.connection.database;
 
     for table in table_names {
+        if config.mutation_fallback_tables.contains(table) {
+            continue;
+        }
+
         let engine_full = match connection.table_engine_full(database, table).await {
             Ok(Some(engine_full)) => engine_full,
             Ok(None) => {
@@ -451,6 +490,25 @@ impl ClickhouseConnection {
                     "Failed to read engine_full of {database_name}.{table_name}: {e}"
                 ))
             })
+    }
+
+    pub async fn tables_with_projections(
+        &self,
+        database_name: &str,
+    ) -> errors::Result<std::collections::HashSet<String>> {
+        let tables: Vec<String> = self
+            .client
+            .query("SELECT DISTINCT table FROM system.projections WHERE database = ?")
+            .bind(database_name)
+            .fetch_all()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to list projections in {database_name}: {e}"
+                ))
+            })?;
+
+        Ok(tables.into_iter().collect())
     }
 
     pub async fn list_columns_by_tablename(

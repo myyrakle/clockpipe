@@ -304,6 +304,11 @@ pub struct ClickHouseConfig {
     /// delete as a lightweight mutation.
     #[serde(default = "default::clickhouse::auto_enable_lightweight_update_settings")]
     pub auto_enable_lightweight_update_settings: bool,
+    /// Tables that keep using `ALTER TABLE ... DELETE` even when `delete_mode` is lightweight.
+    /// Filled at startup with tables that have projections: ClickHouse rejects lightweight
+    /// deletes on them (`lightweight_mutation_projection_mode = throw`).
+    #[serde(skip)]
+    pub mutation_fallback_tables: std::collections::HashSet<String>,
 }
 
 /// How deletes are applied to ClickHouse tables.

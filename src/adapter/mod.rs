@@ -286,7 +286,16 @@ pub trait IntoClickhouse {
             let database_name = &clickhouse_config.connection.database;
             let keys = keys.join(", ");
 
-            delete_queries.push(match clickhouse_config.delete_mode {
+            let delete_mode = if clickhouse_config
+                .mutation_fallback_tables
+                .contains(table_name)
+            {
+                ClickHouseDeleteMode::Mutation
+            } else {
+                clickhouse_config.delete_mode
+            };
+
+            delete_queries.push(match delete_mode {
                 ClickHouseDeleteMode::Mutation => format!(
                     "ALTER TABLE {database_name}.{table_name} DELETE WHERE {key_expression} IN ({keys})"
                 ),
@@ -344,6 +353,7 @@ mod tests {
             table_options: Default::default(),
             delete_mode: ClickHouseDeleteMode::Mutation,
             auto_enable_lightweight_update_settings: true,
+            mutation_fallback_tables: Default::default(),
         }
     }
 
@@ -428,6 +438,41 @@ mod tests {
             queries,
             vec![
                 "DELETE FROM db.items WHERE (tenant_id, id) IN ((1, 'u1'), (2, 'u2')) SETTINGS lightweight_delete_mode = 'lightweight_update'"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_queries_fall_back_to_mutation_for_tables_with_projections() {
+        let source_columns = vec![
+            postgres_column(1, "id", "int8", true),
+            postgres_column(2, "name", "text", false),
+        ];
+        let clickhouse_columns = vec![
+            clickhouse_column(1, "id", "Int64", true),
+            clickhouse_column(2, "name", "String", false),
+        ];
+        let rows = vec![row(&["1", "a"])];
+        let mut config = clickhouse_config();
+        config.delete_mode = ClickHouseDeleteMode::LightweightUpdate;
+        config.mutation_fallback_tables.insert("users".to_string());
+
+        let users = TestPipe
+            .generate_delete_queries(&config, &clickhouse_columns, &source_columns, "users", &rows)
+            .unwrap();
+        let orders = TestPipe
+            .generate_delete_queries(&config, &clickhouse_columns, &source_columns, "orders", &rows)
+            .unwrap();
+
+        assert_eq!(
+            users,
+            vec!["ALTER TABLE db.users DELETE WHERE id IN (1)".to_string()]
+        );
+        assert_eq!(
+            orders,
+            vec![
+                "DELETE FROM db.orders WHERE id IN (1) SETTINGS lightweight_delete_mode = 'lightweight_update'"
                     .to_string()
             ]
         );

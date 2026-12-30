@@ -49,4 +49,6 @@ At startup clockpipe reads `SELECT version()`. If the server is older than the m
 
 `lightweight_update` needs the table settings `enable_block_number_column = 1` and `enable_block_offset_column = 1`; without them Clickhouse silently runs the delete as a lightweight mutation. Tables created by clockpipe get them. For existing tables, clockpipe checks each table at startup and runs `ALTER TABLE ... MODIFY SETTING` only on tables that lack them. Set `auto_enable_lightweight_update_settings` to `false` to only log those tables instead.
 
+Clickhouse rejects lightweight deletes on tables with projections. With a lightweight mode, clockpipe finds such tables at startup and keeps using `mutation` for them.
+
 For more information, see the official documentation on [lightweight delete](https://clickhouse.com/docs/sql-reference/statements/delete) and [lightweight update](https://clickhouse.com/docs/sql-reference/statements/update).

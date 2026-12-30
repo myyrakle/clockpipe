@@ -136,6 +136,14 @@ impl IPipe for PostgresPipe {
             .map(|table| table.table_name.clone())
             .collect();
 
+        self.clickhouse_config.mutation_fallback_tables =
+            adapter::clickhouse::find_mutation_fallback_tables(
+                &self.clickhouse_connection,
+                &self.clickhouse_config,
+                &table_names,
+            )
+            .await;
+
         adapter::clickhouse::ensure_lightweight_update_settings(
             &self.clickhouse_connection,
             &self.clickhouse_config,
