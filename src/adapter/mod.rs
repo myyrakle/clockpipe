@@ -304,7 +304,7 @@ mod tests {
     use super::*;
     use crate::{
         adapter::postgres::{PostgresColumn, PostgresCopyRow, pgoutput::PgOutputValue},
-        config::{ClickHouseConfig, ClickHouseConnectionConfig},
+        config::{ClickHouseConfig, ClickHouseConnectionConfig, ClickHouseDeleteMode},
         errors,
     };
 
@@ -323,6 +323,8 @@ mod tests {
             },
             disable_sync_loop: false,
             table_options: Default::default(),
+            delete_mode: ClickHouseDeleteMode::Mutation,
+            auto_enable_lightweight_update_settings: true,
         }
     }
 
