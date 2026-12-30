@@ -133,8 +133,13 @@ pub mod default {
             INDEX_GRANULARITY
         }
 
-        /// Maximum number of rows deleted by a single `ALTER TABLE ... DELETE` mutation.
+        /// Maximum number of rows deleted by a single delete query.
         pub const DELETE_BATCH_SIZE: usize = 10_000;
+
+        pub const AUTO_ENABLE_LIGHTWEIGHT_UPDATE_SETTINGS: bool = true;
+        pub fn auto_enable_lightweight_update_settings() -> bool {
+            AUTO_ENABLE_LIGHTWEIGHT_UPDATE_SETTINGS
+        }
     }
 
     pub mod mongodb {
@@ -291,6 +296,32 @@ pub struct ClickHouseConfig {
     pub disable_sync_loop: bool,
     #[serde(default)]
     pub table_options: ClickHouseTableOptions,
+    /// How deleted source rows are removed from ClickHouse.
+    #[serde(default)]
+    pub delete_mode: ClickHouseDeleteMode,
+    /// With `delete_mode = lightweight_update`, enable the block number/offset columns on
+    /// existing tables that lack them at startup. Without them ClickHouse silently runs the
+    /// delete as a lightweight mutation.
+    #[serde(default = "default::clickhouse::auto_enable_lightweight_update_settings")]
+    pub auto_enable_lightweight_update_settings: bool,
+    /// Tables that keep using `ALTER TABLE ... DELETE` even when `delete_mode` is lightweight.
+    /// Filled at startup with tables that have projections: ClickHouse rejects lightweight
+    /// deletes on them (`lightweight_mutation_projection_mode = throw`).
+    #[serde(skip)]
+    pub mutation_fallback_tables: std::collections::HashSet<String>,
+}
+
+/// How deletes are applied to ClickHouse tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickHouseDeleteMode {
+    /// `ALTER TABLE ... DELETE` mutation that rewrites the affected parts.
+    #[default]
+    Mutation,
+    /// `DELETE FROM` that masks rows through the `_row_exists` column (ClickHouse 24.4+).
+    LightweightDelete,
+    /// `DELETE FROM` written as a patch part instead of a mutation (ClickHouse 25.8+).
+    LightweightUpdate,
 }
 
 impl ClickHouseConfig {
@@ -308,4 +339,34 @@ pub struct ClickHouseConnectionConfig {
     pub database: String,
     #[serde(default)]
     pub secure: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clickhouse_config_defaults_to_mutation_and_auto_enable() {
+        let config: ClickHouseConfig = serde_json::from_str(
+            r#"{"connection":{"host":"h","port":8123,"username":"u","password":"p","database":"d"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.delete_mode, ClickHouseDeleteMode::Mutation);
+        assert!(config.auto_enable_lightweight_update_settings);
+    }
+
+    #[test]
+    fn clickhouse_config_parses_delete_mode_and_flag() {
+        let config: ClickHouseConfig = serde_json::from_str(
+            r#"{"connection":{"host":"h","port":8123,"username":"u","password":"p","database":"d"},
+                "delete_mode":"lightweight_update","auto_enable_lightweight_update_settings":false}"#,
+        )
+        .unwrap();
+        assert_eq!(config.delete_mode, ClickHouseDeleteMode::LightweightUpdate);
+        assert!(!config.auto_enable_lightweight_update_settings);
+
+        let lightweight_delete: ClickHouseDeleteMode =
+            serde_json::from_str(r#""lightweight_delete""#).unwrap();
+        assert_eq!(lightweight_delete, ClickHouseDeleteMode::LightweightDelete);
+    }
 }

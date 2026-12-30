@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use crate::{
     adapter::clickhouse::{ClickhouseColumn, ClickhouseType},
     config::{
-        ClickHouseConfig, ClickHouseTableOptions,
+        ClickHouseConfig, ClickHouseDeleteMode, ClickHouseTableOptions,
         default::clickhouse::{
             DELETE_BATCH_SIZE, INDEX_GRANULARITY, MIN_AGE_TO_FORCE_MERGE_SECONDS,
         },
@@ -108,6 +108,13 @@ pub trait IntoClickhouse {
                 .as_str(),
         );
 
+        // Lightweight updates (patch parts) need the block number/offset columns. Without them
+        // ClickHouse silently runs the delete as a mutation.
+        if clickhouse_config.delete_mode == ClickHouseDeleteMode::LightweightUpdate {
+            query.push_str(", enable_block_number_column = 1\n");
+            query.push_str(", enable_block_offset_column = 1\n");
+        }
+
         if let Some(storage_policy) = &table_options.storage_policy {
             query.push_str(
                 format!(
@@ -201,7 +208,8 @@ pub trait IntoClickhouse {
         insert_query
     }
 
-    /// Generates `ALTER TABLE ... DELETE` queries for the given rows.
+    /// Generates delete queries for the given rows, shaped by `clickhouse_config.delete_mode`:
+    /// `ALTER TABLE ... DELETE` (mutation) or `DELETE FROM` (lightweight delete / lightweight update).
     ///
     /// Rows are split into chunks of `DELETE_BATCH_SIZE`, one query per chunk.
     /// Keys are matched with `IN` instead of `(pk = v1) OR (pk = v2) OR ...`: the parser folds a
@@ -275,11 +283,32 @@ pub trait IntoClickhouse {
                 }
             }
 
-            delete_queries.push(format!(
-                "ALTER TABLE {}.{table_name} DELETE WHERE {key_expression} IN ({})",
-                clickhouse_config.connection.database,
-                keys.join(", ")
-            ));
+            let database_name = &clickhouse_config.connection.database;
+            let keys = keys.join(", ");
+
+            let delete_mode = if clickhouse_config
+                .mutation_fallback_tables
+                .contains(table_name)
+            {
+                ClickHouseDeleteMode::Mutation
+            } else {
+                clickhouse_config.delete_mode
+            };
+
+            delete_queries.push(match delete_mode {
+                ClickHouseDeleteMode::Mutation => format!(
+                    "ALTER TABLE {database_name}.{table_name} DELETE WHERE {key_expression} IN ({keys})"
+                ),
+                // `enable_lightweight_delete` is sent explicitly so a profile that disables it does not
+                // reject the delete. A lightweight delete only applies to parts that exist when it is
+                // created, so rows inserted afterwards with the same key survive. No need to wait for it.
+                ClickHouseDeleteMode::LightweightDelete => format!(
+                    "DELETE FROM {database_name}.{table_name} WHERE {key_expression} IN ({keys}) SETTINGS enable_lightweight_delete = 1, lightweight_deletes_sync = 0"
+                ),
+                ClickHouseDeleteMode::LightweightUpdate => format!(
+                    "DELETE FROM {database_name}.{table_name} WHERE {key_expression} IN ({keys}) SETTINGS enable_lightweight_delete = 1, lightweight_delete_mode = 'lightweight_update'"
+                ),
+            });
         }
 
         Ok(delete_queries)
@@ -323,6 +352,9 @@ mod tests {
             },
             disable_sync_loop: false,
             table_options: Default::default(),
+            delete_mode: ClickHouseDeleteMode::Mutation,
+            auto_enable_lightweight_update_settings: true,
+            mutation_fallback_tables: Default::default(),
         }
     }
 
@@ -353,6 +385,129 @@ mod tests {
                 .iter()
                 .map(|v| PgOutputValue::Text(v.to_string()))
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn delete_queries_use_lightweight_delete_mode() {
+        let source_columns = vec![
+            postgres_column(1, "id", "int8", true),
+            postgres_column(2, "name", "text", false),
+        ];
+        let clickhouse_columns = vec![
+            clickhouse_column(1, "id", "Int64", true),
+            clickhouse_column(2, "name", "String", false),
+        ];
+        let rows = vec![row(&["1", "a"]), row(&["2", "b"]), row(&["3", "c"])];
+        let mut config = clickhouse_config();
+        config.delete_mode = ClickHouseDeleteMode::LightweightDelete;
+
+        let queries = TestPipe
+            .generate_delete_queries(&config, &clickhouse_columns, &source_columns, "users", &rows)
+            .unwrap();
+
+        assert_eq!(
+            queries,
+            vec![
+                "DELETE FROM db.users WHERE id IN (1, 2, 3) SETTINGS enable_lightweight_delete = 1, lightweight_deletes_sync = 0"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_queries_use_lightweight_update_mode_with_composite_key() {
+        let source_columns = vec![
+            postgres_column(1, "tenant_id", "int8", true),
+            postgres_column(2, "id", "uuid", true),
+            postgres_column(3, "value", "text", false),
+        ];
+        let clickhouse_columns = vec![
+            clickhouse_column(1, "tenant_id", "Int64", true),
+            clickhouse_column(2, "id", "String", true),
+            clickhouse_column(3, "value", "String", false),
+        ];
+        let rows = vec![row(&["1", "u1", "x"]), row(&["2", "u2", "y"])];
+        let mut config = clickhouse_config();
+        config.delete_mode = ClickHouseDeleteMode::LightweightUpdate;
+
+        let queries = TestPipe
+            .generate_delete_queries(&config, &clickhouse_columns, &source_columns, "items", &rows)
+            .unwrap();
+
+        assert_eq!(
+            queries,
+            vec![
+                "DELETE FROM db.items WHERE (tenant_id, id) IN ((1, 'u1'), (2, 'u2')) SETTINGS enable_lightweight_delete = 1, lightweight_delete_mode = 'lightweight_update'"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_queries_fall_back_to_mutation_for_tables_with_projections() {
+        let source_columns = vec![
+            postgres_column(1, "id", "int8", true),
+            postgres_column(2, "name", "text", false),
+        ];
+        let clickhouse_columns = vec![
+            clickhouse_column(1, "id", "Int64", true),
+            clickhouse_column(2, "name", "String", false),
+        ];
+        let rows = vec![row(&["1", "a"])];
+        let mut config = clickhouse_config();
+        config.delete_mode = ClickHouseDeleteMode::LightweightUpdate;
+        config.mutation_fallback_tables.insert("users".to_string());
+
+        let users = TestPipe
+            .generate_delete_queries(&config, &clickhouse_columns, &source_columns, "users", &rows)
+            .unwrap();
+        let orders = TestPipe
+            .generate_delete_queries(&config, &clickhouse_columns, &source_columns, "orders", &rows)
+            .unwrap();
+
+        assert_eq!(
+            users,
+            vec!["ALTER TABLE db.users DELETE WHERE id IN (1)".to_string()]
+        );
+        assert_eq!(
+            orders,
+            vec![
+                "DELETE FROM db.orders WHERE id IN (1) SETTINGS enable_lightweight_delete = 1, lightweight_delete_mode = 'lightweight_update'"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn create_table_adds_block_columns_only_for_lightweight_update() {
+        let columns = vec![
+            postgres_column(1, "id", "int8", true),
+            postgres_column(2, "name", "text", false),
+        ];
+        let create_table_query = |mode| {
+            let mut config = clickhouse_config();
+            config.delete_mode = mode;
+            TestPipe.generate_create_table_query(
+                &config,
+                &ClickHouseTableOptions::default(),
+                "users",
+                &columns,
+                "",
+            )
+        };
+
+        let lightweight_update = create_table_query(ClickHouseDeleteMode::LightweightUpdate);
+        assert!(lightweight_update.contains("enable_block_number_column = 1"));
+        assert!(lightweight_update.contains("enable_block_offset_column = 1"));
+
+        for mode in [
+            ClickHouseDeleteMode::Mutation,
+            ClickHouseDeleteMode::LightweightDelete,
+        ] {
+            let query = create_table_query(mode);
+            assert!(!query.contains("enable_block_number_column"));
+            assert!(!query.contains("enable_block_offset_column"));
         }
     }
 
