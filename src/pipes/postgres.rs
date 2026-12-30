@@ -118,9 +118,30 @@ impl IPipe for PostgresPipe {
             .await
             .expect("Failed to setup Postgres Pipe");
 
+        // Decide the delete mode before setup_table: new tables get settings that depend on it.
+        self.clickhouse_config.delete_mode = adapter::clickhouse::resolve_effective_delete_mode(
+            &self.clickhouse_connection,
+            self.clickhouse_config.delete_mode,
+        )
+        .await;
+
         self.setup_table()
             .await
             .expect("Failed to setup ClickHouse table");
+
+        let table_names: Vec<String> = self
+            .postgres_config
+            .tables
+            .iter()
+            .map(|table| table.table_name.clone())
+            .collect();
+
+        adapter::clickhouse::ensure_lightweight_update_settings(
+            &self.clickhouse_connection,
+            &self.clickhouse_config,
+            &table_names,
+        )
+        .await;
     }
 
     async fn first_sync(&self) {

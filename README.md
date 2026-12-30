@@ -82,6 +82,7 @@ clockpipe run --config-file ./clockpipe-config.json
 ```
 
 - The initial copy state is stored in the `_clockpipe_copy_state` table in the target ClickHouse database. If the worker stops before a table's copy completes, the next start truncates that ClickHouse table and copies it again. A non-empty table without an unfinished copy is treated as already copied. Copies interrupted before this table existed cannot be detected.
+- Deletes use `ALTER TABLE ... DELETE` mutations by default. On large tables, set `target.clickhouse.delete_mode` to `lightweight_delete` or `lightweight_update`. See [Clickhouse options](./docs/clickhouse/README.md#delete-mode).
 
 ## ETC
 
