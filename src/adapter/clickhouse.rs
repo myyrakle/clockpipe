@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{adapter::IntoClickhouseValue, config::ClickHouseDeleteMode, errors};
+use crate::{adapter::IntoClickhouseValue, config::{ClickHouseConfig, ClickHouseDeleteMode}, errors};
 
 #[derive(Clone)]
 pub struct ClickhouseConnection {
@@ -264,6 +264,103 @@ pub fn resolve_delete_mode(
         .unwrap_or(Mutation)
 }
 
+/// Whether a table definition (`system.tables.engine_full`) lacks the block number/offset
+/// columns that lightweight updates need.
+pub fn lacks_lightweight_update_settings(engine_full: &str) -> bool {
+    !(engine_full.contains("enable_block_number_column = 1")
+        && engine_full.contains("enable_block_offset_column = 1"))
+}
+
+pub fn generate_enable_lightweight_update_settings_query(database: &str, table: &str) -> String {
+    format!(
+        "ALTER TABLE {database}.{table} MODIFY SETTING enable_block_number_column = 1, enable_block_offset_column = 1"
+    )
+}
+
+/// Resolves the configured delete mode against the server version.
+/// Never fails: an unreadable version falls back to `mutation` with a warning.
+pub async fn resolve_effective_delete_mode(
+    connection: &ClickhouseConnection,
+    requested: ClickHouseDeleteMode,
+) -> ClickHouseDeleteMode {
+    if requested == ClickHouseDeleteMode::Mutation {
+        return requested;
+    }
+
+    let version = match connection.server_version().await {
+        Ok(version) => version,
+        Err(error) => {
+            log::warn!(
+                "Could not read ClickHouse version ({error}); falling back from {requested:?} to Mutation"
+            );
+            return ClickHouseDeleteMode::Mutation;
+        }
+    };
+
+    let effective = resolve_delete_mode(requested, ClickhouseVersion::parse(&version));
+
+    if effective == requested {
+        log::info!("ClickHouse {version}: using {effective:?} for deletes");
+    } else {
+        log::warn!(
+            "ClickHouse {version} does not support {requested:?}; falling back to {effective:?}"
+        );
+    }
+
+    effective
+}
+
+/// With `lightweight_update`, makes sure each table has the block number/offset columns.
+/// Missing ones are enabled when `auto_enable_lightweight_update_settings` is on, otherwise only
+/// reported. Failures are logged and skipped: such a table still works, as a lightweight mutation.
+pub async fn ensure_lightweight_update_settings(
+    connection: &ClickhouseConnection,
+    config: &ClickHouseConfig,
+    table_names: &[String],
+) {
+    if config.delete_mode != ClickHouseDeleteMode::LightweightUpdate {
+        return;
+    }
+
+    let database = &config.connection.database;
+
+    for table in table_names {
+        let engine_full = match connection.table_engine_full(database, table).await {
+            Ok(Some(engine_full)) => engine_full,
+            Ok(None) => {
+                log::warn!("{database}.{table} not found; skipping lightweight update settings");
+                continue;
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not read settings of {database}.{table} ({error}); skipping lightweight update settings"
+                );
+                continue;
+            }
+        };
+
+        if !lacks_lightweight_update_settings(&engine_full) {
+            continue;
+        }
+
+        if !config.auto_enable_lightweight_update_settings {
+            log::warn!(
+                "{database}.{table} lacks enable_block_number_column/enable_block_offset_column; deletes run as lightweight mutations"
+            );
+            continue;
+        }
+
+        let query = generate_enable_lightweight_update_settings_query(database, table);
+
+        match connection.execute_query(&query).await {
+            Ok(()) => log::info!("Enabled lightweight update settings on {database}.{table}"),
+            Err(error) => log::warn!(
+                "Failed to enable lightweight update settings on {database}.{table} ({error}); deletes run as lightweight mutations"
+            ),
+        }
+    }
+}
+
 impl ClickhouseConnection {
     pub fn new(config: &crate::config::ClickHouseConnectionConfig) -> Self {
         let scheme = if config.secure { "https" } else { "http" };
@@ -334,6 +431,24 @@ impl ClickhouseConnection {
             .map_err(|e| {
                 crate::errors::Errors::DatabaseQueryError(format!(
                     "Failed to read ClickHouse version: {e}"
+                ))
+            })
+    }
+
+    pub async fn table_engine_full(
+        &self,
+        database_name: &str,
+        table_name: &str,
+    ) -> errors::Result<Option<String>> {
+        self.client
+            .query("SELECT engine_full FROM system.tables WHERE database = ? AND name = ?")
+            .bind(database_name)
+            .bind(table_name)
+            .fetch_optional::<String>()
+            .await
+            .map_err(|e| {
+                crate::errors::Errors::DatabaseQueryError(format!(
+                    "Failed to read engine_full of {database_name}.{table_name}: {e}"
                 ))
             })
     }
@@ -604,6 +719,30 @@ const COPY_STATE_TABLE: &str = "_clockpipe_copy_state";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lacks_lightweight_update_settings_detects_missing_or_disabled() {
+        assert!(lacks_lightweight_update_settings(
+            "ReplacingMergeTree ORDER BY id SETTINGS index_granularity = 8192"
+        ));
+        assert!(lacks_lightweight_update_settings(
+            "ReplacingMergeTree ORDER BY id SETTINGS enable_block_number_column = 1, index_granularity = 8192"
+        ));
+        assert!(lacks_lightweight_update_settings(
+            "ReplacingMergeTree ORDER BY id SETTINGS enable_block_number_column = 0, enable_block_offset_column = 0"
+        ));
+        assert!(!lacks_lightweight_update_settings(
+            "ReplacingMergeTree ORDER BY id SETTINGS index_granularity = 8192, enable_block_number_column = 1, enable_block_offset_column = 1"
+        ));
+    }
+
+    #[test]
+    fn enable_lightweight_update_settings_query() {
+        assert_eq!(
+            generate_enable_lightweight_update_settings_query("prod_replica", "source_statistics"),
+            "ALTER TABLE prod_replica.source_statistics MODIFY SETTING enable_block_number_column = 1, enable_block_offset_column = 1"
+        );
+    }
 
     #[test]
     fn version_parse_reads_major_minor() {
