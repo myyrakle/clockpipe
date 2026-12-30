@@ -1,1 +1,1 @@
-sudo docker buildx build --platform linux/amd64,linux/arm64 -t myyrakle/clockpipe:v0.8.0 --push  .
+sudo docker buildx build --platform linux/amd64,linux/arm64 -t myyrakle/clockpipe:v0.9.0 --push  .
