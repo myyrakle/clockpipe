@@ -221,15 +221,16 @@ impl std::fmt::Display for ClickhouseVersion {
     }
 }
 
-/// Oldest server version that supports the delete mode.
+/// Oldest server version that supports the delete mode as clockpipe sends it.
+/// `lightweight_delete` needs 24.4 for the `lightweight_deletes_sync` setting.
 /// `lightweight_update` needs 25.8: in 25.7 lightweight updates were experimental and gated
 /// behind `allow_experimental_lightweight_update`.
 pub fn minimum_version(mode: ClickHouseDeleteMode) -> Option<ClickhouseVersion> {
     match mode {
         ClickHouseDeleteMode::Mutation => None,
         ClickHouseDeleteMode::LightweightDelete => Some(ClickhouseVersion {
-            major: 23,
-            minor: 3,
+            major: 24,
+            minor: 4,
         }),
         ClickHouseDeleteMode::LightweightUpdate => Some(ClickhouseVersion {
             major: 25,
@@ -325,22 +326,38 @@ pub async fn find_mutation_fallback_tables(
     let database = &config.connection.database;
 
     let projection_tables = match connection.tables_with_projections(database).await {
-        Ok(tables) => tables,
+        Ok(tables) => Some(tables),
         Err(error) => {
-            log::warn!("Could not read projections in {database} ({error}); assuming none");
-            return Default::default();
+            log::warn!(
+                "Could not read projections in {database} ({error}); using Mutation for every table"
+            );
+            None
         }
     };
 
-    table_names
-        .iter()
-        .filter(|table| projection_tables.contains(*table))
-        .inspect(|table| {
+    let fallback_tables = select_mutation_fallback_tables(projection_tables.as_ref(), table_names);
+
+    if projection_tables.is_some() {
+        for table in &fallback_tables {
             log::warn!(
                 "{database}.{table} has projections; using Mutation for its deletes instead of {:?}",
                 config.delete_mode
-            )
-        })
+            );
+        }
+    }
+
+    fallback_tables
+}
+
+/// Tables with projections, or every table when the projections could not be read: a lightweight
+/// delete on an unknown table might be rejected forever, a mutation always works.
+pub fn select_mutation_fallback_tables(
+    projection_tables: Option<&std::collections::HashSet<String>>,
+    table_names: &[String],
+) -> std::collections::HashSet<String> {
+    table_names
+        .iter()
+        .filter(|table| projection_tables.is_none_or(|tables| tables.contains(*table)))
         .cloned()
         .collect()
 }
@@ -803,6 +820,22 @@ mod tests {
     }
 
     #[test]
+    fn mutation_fallback_tables_cover_all_tables_when_projections_are_unknown() {
+        let table_names = vec!["users".to_string(), "orders".to_string()];
+        let projection_tables: std::collections::HashSet<String> =
+            ["users".to_string(), "other".to_string()].into_iter().collect();
+
+        assert_eq!(
+            select_mutation_fallback_tables(Some(&projection_tables), &table_names),
+            ["users".to_string()].into_iter().collect()
+        );
+        assert_eq!(
+            select_mutation_fallback_tables(None, &table_names),
+            ["users".to_string(), "orders".to_string()].into_iter().collect()
+        );
+    }
+
+    #[test]
     fn version_parse_reads_major_minor() {
         assert_eq!(
             ClickhouseVersion::parse("26.5.4.21"),
@@ -828,8 +861,9 @@ mod tests {
         assert_eq!(resolve_delete_mode(LightweightUpdate, v(25, 8)), LightweightUpdate);
         assert_eq!(resolve_delete_mode(LightweightUpdate, v(25, 7)), LightweightDelete);
         assert_eq!(resolve_delete_mode(LightweightUpdate, v(23, 2)), Mutation);
-        assert_eq!(resolve_delete_mode(LightweightDelete, v(23, 3)), LightweightDelete);
-        assert_eq!(resolve_delete_mode(LightweightDelete, v(22, 8)), Mutation);
+        assert_eq!(resolve_delete_mode(LightweightDelete, v(24, 4)), LightweightDelete);
+        assert_eq!(resolve_delete_mode(LightweightDelete, v(24, 3)), Mutation);
+        assert_eq!(resolve_delete_mode(LightweightUpdate, v(24, 3)), Mutation);
         assert_eq!(resolve_delete_mode(LightweightUpdate, None), Mutation);
         assert_eq!(resolve_delete_mode(Mutation, v(26, 5)), Mutation);
     }

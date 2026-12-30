@@ -318,7 +318,7 @@ pub enum ClickHouseDeleteMode {
     /// `ALTER TABLE ... DELETE` mutation that rewrites the affected parts.
     #[default]
     Mutation,
-    /// `DELETE FROM` that masks rows through the `_row_exists` column (ClickHouse 23.3+).
+    /// `DELETE FROM` that masks rows through the `_row_exists` column (ClickHouse 24.4+).
     LightweightDelete,
     /// `DELETE FROM` written as a patch part instead of a mutation (ClickHouse 25.8+).
     LightweightUpdate,

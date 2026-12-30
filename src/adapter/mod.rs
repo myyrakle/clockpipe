@@ -299,13 +299,14 @@ pub trait IntoClickhouse {
                 ClickHouseDeleteMode::Mutation => format!(
                     "ALTER TABLE {database_name}.{table_name} DELETE WHERE {key_expression} IN ({keys})"
                 ),
-                // A lightweight delete only applies to parts that exist when it is created, so rows
-                // inserted afterwards with the same key survive. No need to wait for it.
+                // `enable_lightweight_delete` is sent explicitly so a profile that disables it does not
+                // reject the delete. A lightweight delete only applies to parts that exist when it is
+                // created, so rows inserted afterwards with the same key survive. No need to wait for it.
                 ClickHouseDeleteMode::LightweightDelete => format!(
-                    "DELETE FROM {database_name}.{table_name} WHERE {key_expression} IN ({keys}) SETTINGS lightweight_deletes_sync = 0"
+                    "DELETE FROM {database_name}.{table_name} WHERE {key_expression} IN ({keys}) SETTINGS enable_lightweight_delete = 1, lightweight_deletes_sync = 0"
                 ),
                 ClickHouseDeleteMode::LightweightUpdate => format!(
-                    "DELETE FROM {database_name}.{table_name} WHERE {key_expression} IN ({keys}) SETTINGS lightweight_delete_mode = 'lightweight_update'"
+                    "DELETE FROM {database_name}.{table_name} WHERE {key_expression} IN ({keys}) SETTINGS enable_lightweight_delete = 1, lightweight_delete_mode = 'lightweight_update'"
                 ),
             });
         }
@@ -408,7 +409,7 @@ mod tests {
         assert_eq!(
             queries,
             vec![
-                "DELETE FROM db.users WHERE id IN (1, 2, 3) SETTINGS lightweight_deletes_sync = 0"
+                "DELETE FROM db.users WHERE id IN (1, 2, 3) SETTINGS enable_lightweight_delete = 1, lightweight_deletes_sync = 0"
                     .to_string()
             ]
         );
@@ -437,7 +438,7 @@ mod tests {
         assert_eq!(
             queries,
             vec![
-                "DELETE FROM db.items WHERE (tenant_id, id) IN ((1, 'u1'), (2, 'u2')) SETTINGS lightweight_delete_mode = 'lightweight_update'"
+                "DELETE FROM db.items WHERE (tenant_id, id) IN ((1, 'u1'), (2, 'u2')) SETTINGS enable_lightweight_delete = 1, lightweight_delete_mode = 'lightweight_update'"
                     .to_string()
             ]
         );
@@ -472,7 +473,7 @@ mod tests {
         assert_eq!(
             orders,
             vec![
-                "DELETE FROM db.orders WHERE id IN (1) SETTINGS lightweight_delete_mode = 'lightweight_update'"
+                "DELETE FROM db.orders WHERE id IN (1) SETTINGS enable_lightweight_delete = 1, lightweight_delete_mode = 'lightweight_update'"
                     .to_string()
             ]
         );
