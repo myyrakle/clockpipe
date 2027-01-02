@@ -37,6 +37,8 @@ pub enum ClickhouseType {
     String,
     FixedString(u64),
     Decimal,
+    /// `Decimal(precision, scale)`
+    DecimalScaled(u8, u8),
     Date,
     Date32,
     Time,
@@ -78,6 +80,9 @@ impl ClickhouseType {
             ClickhouseType::String => "String".to_string(),
             ClickhouseType::FixedString(size) => format!("FixedString({size})"),
             ClickhouseType::Decimal => "Decimal".to_string(),
+            ClickhouseType::DecimalScaled(precision, scale) => {
+                format!("Decimal({precision}, {scale})")
+            }
             ClickhouseType::Date => "Date".to_string(),
             ClickhouseType::Date32 => "Date32".to_string(),
             ClickhouseType::Time => "Time".to_string(),

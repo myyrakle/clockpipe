@@ -22,6 +22,7 @@ pub enum Errors {
     CountTableRowsFailed(String),
     ResumeTokenParseError(String),
     PrimaryKeyNotFound(String),
+    OffsetStoreFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, Errors>;
@@ -67,6 +68,7 @@ impl std::fmt::Display for Errors {
             Errors::CountTableRowsFailed(msg) => write!(f, "Failed to count table rows: {msg}"),
             Errors::ResumeTokenParseError(msg) => write!(f, "Failed to parse resume token: {msg}"),
             Errors::PrimaryKeyNotFound(msg) => write!(f, "Primary key not found: {msg}"),
+            Errors::OffsetStoreFailed(msg) => write!(f, "Offset store error: {msg}"),
         }
     }
 }

@@ -46,6 +46,11 @@ async fn main() {
 
                     pipes::mongodb::run_mongodb_pipe(config).await;
                 }
+                config::SourceType::MySQL => {
+                    log::info!("Start MySQL pipe");
+
+                    pipes::mysql::run_mysql_pipe(config).await;
+                }
             }
         }
     }

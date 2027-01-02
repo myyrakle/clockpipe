@@ -28,6 +28,7 @@ pub struct Source {
     pub source_type: SourceType,
     pub postgres: Option<PostgresConfig>,
     pub mongodb: Option<MongoDBConfig>,
+    pub mysql: Option<MySQLConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -42,6 +43,8 @@ pub enum SourceType {
     Postgres,
     #[serde(rename = "mongodb")]
     MongoDB,
+    #[serde(rename = "mysql")]
+    MySQL,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -109,6 +112,57 @@ pub struct MongoDBSource {
     pub table_options: ClickHouseTableOptions,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MySQLConfig {
+    pub connection: MySQLConnectionConfig,
+    pub tables: Vec<MySQLSource>,
+    /// Replica server_id used for the binlog connection. Must differ from every other replica
+    /// of the source server.
+    #[serde(default = "default::mysql::server_id")]
+    pub server_id: u32,
+    /// File that stores the binlog offset (file/position and GTID set) of the last applied
+    /// transaction.
+    #[serde(default = "default::mysql::offset_path")]
+    pub offset_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MySQLConnectionConfig {
+    pub host: String,
+    #[serde(default = "default::mysql::port")]
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub database: String,
+    #[serde(default)]
+    pub ssl_mode: MySQLSslMode,
+    #[serde(default)]
+    pub ssl_ca: Option<String>,
+}
+
+/// Same meaning as MySQL `--ssl-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MySQLSslMode {
+    Disabled,
+    #[default]
+    Preferred,
+    Required,
+    VerifyCa,
+    VerifyIdentity,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MySQLSource {
+    pub table_name: String,
+    #[serde(default)]
+    pub skip_copy: bool,
+    #[serde(default)]
+    pub mask_columns: Vec<String>,
+    #[serde(default)]
+    pub table_options: ClickHouseTableOptions,
+}
+
 pub mod default {
     pub mod postgres {
         pub const PUBLICATION_NAME: &str = "clockpipe_publication";
@@ -119,6 +173,23 @@ pub mod default {
         pub const REPLICATION_SLOT_NAME: &str = "clockpipe_replication_slot";
         pub fn replication_slot_name() -> String {
             REPLICATION_SLOT_NAME.to_string()
+        }
+    }
+
+    pub mod mysql {
+        pub const PORT: u16 = 3306;
+        pub fn port() -> u16 {
+            PORT
+        }
+
+        pub const SERVER_ID: u32 = 65535;
+        pub fn server_id() -> u32 {
+            SERVER_ID
+        }
+
+        pub const OFFSET_PATH: &str = "mysql_offset.txt";
+        pub fn offset_path() -> String {
+            OFFSET_PATH.to_string()
         }
     }
 
@@ -368,5 +439,22 @@ mod tests {
         let lightweight_delete: ClickHouseDeleteMode =
             serde_json::from_str(r#""lightweight_delete""#).unwrap();
         assert_eq!(lightweight_delete, ClickHouseDeleteMode::LightweightDelete);
+    }
+
+    #[test]
+    fn mysql_config_defaults() {
+        let config: MySQLConfig = serde_json::from_str(
+            r#"{"connection":{"host":"h","username":"u","password":"p","database":"d"},
+                "tables":[{"table_name":"users"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(config.connection.port, 3306);
+        assert_eq!(config.connection.ssl_mode, MySQLSslMode::Preferred);
+        assert_eq!(config.server_id, 65535);
+        assert_eq!(config.offset_path, "mysql_offset.txt");
+        assert!(!config.tables[0].skip_copy);
+
+        let mode: MySQLSslMode = serde_json::from_str(r#""verify_identity""#).unwrap();
+        assert_eq!(mode, MySQLSslMode::VerifyIdentity);
     }
 }
