@@ -58,6 +58,7 @@ config example
 | source.source_type                  | Type of data source (DB type)                                                | true     |         |
 | source.postgres                     | See [The PostgreSQL Document](./postgres/README.md)                          | -        |         |
 | source.mongodb                      | See [The MongoDB Document](./mongodb/README.md)                              | -        |         |
+| source.mysql                        | See [The MySQL Document](./mysql/README.md)                                  | -        |         |
 | target                              | Where to store your data (by default clickhouse)                             | true     |         |
 | target.target_type                  | clickhouse                                                                   | true     |         |
 | target.clickhouse.table_options     | global table options. [Details](./clickhouse/README.md)                      | false    |         |

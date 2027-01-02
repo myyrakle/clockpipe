@@ -9,7 +9,7 @@
 
 - PostgreSQL (ready)
 - MongoDB (ready)
-- MySQL (not yet)
+- MySQL (ready)
 - CassandraDB (not yet)
 - ScyllaDB (not yet)
 
@@ -42,6 +42,7 @@ sudo docker run -v $(pwd)/clockpipe-config.json:/app/config.json --network host 
 
 1. [PostgreSQL](./docs/postgres/README.md)
 2. [MongoDB](./docs/mongodb/README.md)
+3. [MySQL](./docs/mysql/README.md)
 
 ## How to Run
 

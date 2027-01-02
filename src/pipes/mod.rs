@@ -2,6 +2,8 @@ pub mod postgres;
 
 pub mod mongodb;
 
+pub mod mysql;
+
 use crate::errors::Errors;
 
 #[async_trait::async_trait]
